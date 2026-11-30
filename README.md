@@ -42,6 +42,8 @@ Ad-hoc UTM tagging fragments attribution reports in HubSpot when campaigns or fo
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### Mermaid Flow Diagram
 
 ```mermaid
