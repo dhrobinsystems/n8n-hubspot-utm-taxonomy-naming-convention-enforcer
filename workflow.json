@@ -1,0 +1,699 @@
+{
+  "name": "n8n-hubspot-utm-taxonomy-naming-convention-enforcer",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-utm-taxonomy-enforcer",
+        "responseMode": "lastNode",
+        "options": {}
+      },
+      "id": "note-webhook-trigger",
+      "name": "Webhook: Inbound UTM Payload",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        220,
+        280
+      ],
+      "webhookId": "YOUR_WEBHOOK_ID"
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "node-schedule-trigger",
+      "name": "Schedule: Batch UTM Audit",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        220,
+        520
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 1. Ingestion & Taxonomy Config\nAccepts inbound webhook payloads (HubSpot workflow webhooks or form/event gateways) and scheduled batch sweeps. Loads canonical YAML/JSON taxonomy rules, alias maps (such as `LI` / `linkedin.com` -> `linkedin`), campaign naming regex patterns, dry-run flags (`DRY_RUN=true`), and quarantine settings.",
+        "height": 220,
+        "width": 360,
+        "color": 4
+      },
+      "id": "sticky-ingestion-config",
+      "name": "Sticky: Ingestion & Taxonomy Config",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        160,
+        20
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Load environment configuration and canonical UTM taxonomy rules\nconst env = $env || {};\n\nconst dryRun = String(env.DRY_RUN ?? 'true').toLowerCase() === 'true';\nconst quarantineUnknownParams = String(env.QUARANTINE_UNKNOWN_PARAMS ?? 'true').toLowerCase() === 'true';\nconst strictCampaignPattern = String(env.STRICT_CAMPAIGN_PATTERN ?? 'true').toLowerCase() === 'true';\nconst maxRetries = Number.isFinite(Number(env.MAX_RETRIES)) ? Math.max(0, Math.min(8, Number(env.MAX_RETRIES))) : 4;\nconst retryBaseDelayMs = Number.isFinite(Number(env.RETRY_BASE_DELAY_MS)) ? Math.max(250, Number(env.RETRY_BASE_DELAY_MS)) : 1000;\nconst batchLookbackHours = Number.isFinite(Number(env.BATCH_LOOKBACK_HOURS)) ? Math.max(1, Math.min(720, Number(env.BATCH_LOOKBACK_HOURS))) : 24;\nconst quarantineField = env.HUBSPOT_QUARANTINE_FIELD || 'utm_quarantine_log';\nconst complianceStatusField = env.HUBSPOT_UTM_COMPLIANCE_FIELD || 'utm_taxonomy_status';\nconst alertWebhookUrl = env.ALERT_WEBHOOK_URL || '';\nconst slackChannelName = env.SLACK_CHANNEL_NAME || 'YOUR_SLACK_CHANNEL_NAME';\n\n// Optional JSON taxonomy override passed via ENV (supports YAML-like key/value JSON string)\nlet customTaxonomy = null;\nif (env.UTM_TAXONOMY_JSON) {\n  try {\n    customTaxonomy = JSON.parse(env.UTM_TAXONOMY_JSON);\n  } catch (err) {\n    throw new Error(`Invalid UTM_TAXONOMY_JSON configuration: ${err.message}`);\n  }\n}\n\nconst canonicalTaxonomy = customTaxonomy || {\n  version: '1.0.0',\n  casePolicy: 'lowercase_snake_case',\n  sources: {\n    linkedin: ['linkedin', 'li', 'linkedin.com', 'www.linkedin.com', 'lnkd.in', 'linkedin_ads', 'linkedin-ads'],\n    google: ['google', 'adwords', 'google_ads', 'google-ads', 'google.com', 'gclid'],\n    meta: ['meta', 'facebook', 'fb', 'facebook.com', 'instagram', 'ig', 'ig.com', 'fb_ads', 'meta_ads'],\n    bing: ['bing', 'microsoft', 'microsoft_ads', 'bing_ads', 'bing.com'],\n    x: ['x', 'twitter', 't.co', 'x.com', 'twitter.com', 'x_ads'],\n    youtube: ['youtube', 'yt', 'youtu.be', 'youtube.com'],\n    reddit: ['reddit', 'redd.it', 'reddit.com'],\n    organic_search: ['organic', 'organic_search', 'seo', 'natural'],\n    email: ['email', 'newsletter', 'mailchimp', 'klaviyo', 'hubspot_email', 'drip'],\n    referral: ['referral', 'partner', 'affiliate', 'ref'],\n    direct: ['direct', '(direct)', 'none', 'internal']\n  },\n  mediums: {\n    paid_social: ['paid_social', 'paid-social', 'paidsocial', 'social_paid', 'cpc_social', 'sponsored_social'],\n    organic_social: ['organic_social', 'organic-social', 'organicsocial', 'social', 'social_organic'],\n    paid_search: ['paid_search', 'paid-search', 'ppc', 'cpc', 'sem', 'paidsearch'],\n    organic_search: ['organic_search', 'organic-search', 'organic', 'seo'],\n    email: ['email', 'e-mail', 'newsletter', 'broadcast'],\n    referral: ['referral', 'partner', 'affiliate'],\n    display: ['display', 'banner', 'cpm', 'programmatic', 'retargeting', 'remarketing'],\n    video: ['video', 'preroll', 'in_stream', 'youtube_ads'],\n    direct: ['direct', 'none', '(none)']\n  },\n  allowedSourceMediumPairs: {\n    linkedin: ['paid_social', 'organic_social', 'referral', 'display'],\n    google: ['paid_search', 'organic_search', 'display', 'video'],\n    meta: ['paid_social', 'organic_social', 'display', 'video'],\n    bing: ['paid_search', 'organic_search', 'display'],\n    x: ['paid_social', 'organic_social', 'referral'],\n    youtube: ['video', 'organic_social', 'paid_social'],\n    reddit: ['paid_social', 'organic_social', 'referral'],\n    organic_search: ['organic_search'],\n    email: ['email'],\n    referral: ['referral'],\n    direct: ['direct']\n  },\n  campaignRegex: '^[a-z0-9]+(?:_[a-z0-9]+){2,7}$',\n  allowedQueryParams: [\n    'utm_source',\n    'utm_medium',\n    'utm_campaign',\n    'utm_term',\n    'utm_content',\n    'utm_id'\n  ],\n  knownClickIds: [\n    'gclid',\n    'gbraid',\n    'wbraid',\n    'fbclid',\n    'msclkid',\n    'li_fat_id',\n    'twclid',\n    'ttclid',\n    'rdt_cid',\n    'hsenc',\n    'hsmi',\n    '_hsenc',\n    '_hsmi',\n    'hsa_acc',\n    'hsa_cam',\n    'hsa_grp',\n    'hsa_ad',\n    'hsa_src',\n    'hsa_net',\n    'hsa_ver'\n  ]\n};\n\nconst incomingItems = $input.all();\nconst normalizedEvents = [];\n\nfor (let i = 0; i < incomingItems.length; i++) {\n  const raw = incomingItems[i].json || {};\n  const body = raw.body && typeof raw.body === 'object' ? raw.body : raw;\n  const sourceType = body.scheduledRun ? 'schedule_batch' : 'webhook_event';\n  const correlationId = body.correlationId || body.eventId || `utm-${Date.now()}-${i}`;\n\n  normalizedEvents.push({\n    json: {\n      correlationId,\n      sourceType,\n      receivedAt: new Date().toISOString(),\n      config: {\n        dryRun,\n        quarantineUnknownParams,\n        strictCampaignPattern,\n        maxRetries,\n        retryBaseDelayMs,\n        batchLookbackHours,\n        quarantineField,\n        complianceStatusField,\n        alertWebhookUrl,\n        slackChannelName\n      },\n      taxonomy: canonicalTaxonomy,\n      payload: body\n    }\n  });\n}\n\nif (normalizedEvents.length === 0) {\n  normalizedEvents.push({\n    json: {\n      correlationId: `utm-${Date.now()}-empty`,\n      sourceType: 'manual_or_empty',\n      receivedAt: new Date().toISOString(),\n      config: {\n        dryRun,\n        quarantineUnknownParams,\n        strictCampaignPattern,\n        maxRetries,\n        retryBaseDelayMs,\n        batchLookbackHours,\n        quarantineField,\n        complianceStatusField,\n        alertWebhookUrl,\n        slackChannelName\n      },\n      taxonomy: canonicalTaxonomy,\n      payload: {}\n    }\n  });\n}\n\nreturn normalizedEvents;"
+      },
+      "id": "node-load-config",
+      "name": "Code: Load Taxonomy & Config",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-is-batch",
+              "leftValue": "={{ $json.sourceType }}",
+              "rightValue": "schedule_batch",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-route-mode",
+      "name": "IF: Batch Sweep vs Inbound Event",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build HubSpot CRM contact search query for recent contacts with UTM properties\nconst item = $input.first().json;\nconst lookbackMs = (item.config.batchLookbackHours || 24) * 3600 * 1000;\nconst sinceEpochMs = Date.now() - lookbackMs;\n\nreturn [\n  {\n    json: {\n      ...item,\n      hubspotSearchRequest: {\n        filterGroups: [\n          {\n            filters: [\n              {\n                propertyName: 'lastmodifieddate',\n                operator: 'GTE',\n                value: String(sinceEpochMs)\n              },\n              {\n                propertyName: 'hs_analytics_source',\n                operator: 'HAS_PROPERTY'\n              }\n            ]\n          }\n        ],\n        properties: [\n          'email',\n          'hs_analytics_source',\n          'utm_source',\n          'utm_medium',\n          'utm_campaign',\n          'utm_term',\n          'utm_content',\n          item.config.complianceStatusField,\n          item.config.quarantineField\n        ],\n        limit: 100\n      }\n    }\n  }\n];"
+      },
+      "id": "node-build-hs-query",
+      "name": "Code: Build HubSpot Search Query",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.hubapi.com/crm/v3/objects/contacts/search",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.hubspotSearchRequest) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "node-fetch-hs-contacts",
+      "name": "HTTP: Search HubSpot Contacts",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1200,
+        240
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize batch HubSpot contacts or direct webhook/event payloads into candidate records\nconst contextItem = $('Code: Load Taxonomy & Config').first().json;\nconst inputItems = $input.all();\nconst records = [];\n\nfor (const item of inputItems) {\n  const data = item.json || {};\n  if (Array.isArray(data.body?.results)) {\n    for (const contact of data.body.results) {\n      const props = contact.properties || {};\n      records.push({\n        json: {\n          correlationId: contextItem.correlationId,\n          sourceType: contextItem.sourceType,\n          receivedAt: contextItem.receivedAt,\n          config: contextItem.config,\n          taxonomy: contextItem.taxonomy,\n          record: {\n            contactId: String(contact.id || ''),\n            email: props.email || '',\n            landingUrl: props.hs_analytics_first_url || '',\n            utm: {\n              utm_source: props.utm_source ?? null,\n              utm_medium: props.utm_medium ?? null,\n              utm_campaign: props.utm_campaign ?? null,\n              utm_term: props.utm_term ?? null,\n              utm_content: props.utm_content ?? null\n            },\n            extraQueryParams: {}\n          }\n        }\n      });\n    }\n  } else {\n    const payload = data.payload || data;\n    const utmSource = payload.utm_source ?? payload.properties?.utm_source ?? payload.utm?.source ?? null;\n    const utmMedium = payload.utm_medium ?? payload.properties?.utm_medium ?? payload.utm?.medium ?? null;\n    const utmCampaign = payload.utm_campaign ?? payload.properties?.utm_campaign ?? payload.utm?.campaign ?? null;\n    const utmTerm = payload.utm_term ?? payload.properties?.utm_term ?? payload.utm?.term ?? null;\n    const utmContent = payload.utm_content ?? payload.properties?.utm_content ?? payload.utm?.content ?? null;\n\n    const reservedKeys = new Set([\n      'contactId', 'contact_id', 'email', 'landingUrl', 'landing_url', 'url',\n      'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'utm',\n      'properties', 'scheduledRun', 'correlationId', 'eventId', 'extraQueryParams'\n    ]);\n\n    const extraQueryParams = {};\n    if (payload.extraQueryParams && typeof payload.extraQueryParams === 'object') {\n      Object.assign(extraQueryParams, payload.extraQueryParams);\n    }\n    for (const [k, v] of Object.entries(payload)) {\n      if (!reservedKeys.has(k) && v !== undefined && v !== null && String(v).trim() !== '') {\n        extraQueryParams[k] = v;\n      }\n    }\n\n    records.push({\n      json: {\n        correlationId: data.correlationId || contextItem.correlationId,\n        sourceType: data.sourceType || contextItem.sourceType,\n        receivedAt: data.receivedAt || contextItem.receivedAt,\n        config: data.config || contextItem.config,\n        taxonomy: data.taxonomy || contextItem.taxonomy,\n        record: {\n          contactId: String(payload.contactId || payload.contact_id || ''),\n          email: String(payload.email || ''),\n          landingUrl: String(payload.landingUrl || payload.landing_url || payload.url || ''),\n          utm: {\n            utm_source: utmSource,\n            utm_medium: utmMedium,\n            utm_campaign: utmCampaign,\n            utm_term: utmTerm,\n            utm_content: utmContent\n          },\n          extraQueryParams\n        }\n      }\n    });\n  }\n}\n\nreturn records;"
+      },
+      "id": "node-extract-candidates",
+      "name": "Code: Extract UTM Candidates",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1440,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 2. Canonical Normalization & Quarantine Gate\nMaps casing and aliases (`LI`, `linkedin.com` -> `linkedin`; `FB` -> `meta`; `paid-social` -> `paid_social`), validates allowed source/medium pairs and campaign naming conventions, and isolates rogue query parameters or malformed values into a quarantine payload.",
+        "height": 220,
+        "width": 380,
+        "color": 5
+      },
+      "id": "sticky-normalization-gate",
+      "name": "Sticky: Normalization & Quarantine Gate",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1520,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate and normalize UTM parameters against canonical taxonomy\nconst items = $input.all();\nconst results = [];\n\nfunction slugifySegment(val) {\n  return String(val ?? '')\n    .trim()\n    .toLowerCase()\n    .replace(/^https?:\\/\\//, '')\n    .replace(/\\/.*$/, '')\n    .replace(/[^a-z0-9]+/g, '_')\n    .replace(/^_+|_+$/g, '');\n}\n\nfunction resolveAlias(rawValue, aliasMap) {\n  if (rawValue === null || rawValue === undefined || String(rawValue).trim() === '') {\n    return { matched: false, canonical: '', raw: '' };\n  }\n  const rawStr = String(rawValue).trim();\n  const lowerClean = rawStr.toLowerCase().replace(/^https?:\\/\\//, '').replace(/\\/.*$/, '');\n  const slugClean = slugifySegment(rawStr);\n\n  for (const [canonicalKey, aliases] of Object.entries(aliasMap || {})) {\n    const normalizedAliases = new Set([\n      canonicalKey.toLowerCase(),\n      slugifySegment(canonicalKey),\n      ...(aliases || []).map((a) => String(a).toLowerCase()),\n      ...(aliases || []).map((a) => slugifySegment(a))\n    ]);\n    if (normalizedAliases.has(rawStr.toLowerCase()) || normalizedAliases.has(lowerClean) || normalizedAliases.has(slugClean)) {\n      return { matched: true, canonical: canonicalKey, raw: rawStr };\n    }\n  }\n  return { matched: false, canonical: slugClean, raw: rawStr };\n}\n\nfor (const item of items) {\n  const ctx = item.json;\n  const tax = ctx.taxonomy;\n  const cfg = ctx.config;\n  const rec = ctx.record || {};\n  const rawUtm = rec.utm || {};\n\n  // Parse optional landing URL query parameters as well\n  const mergedExtra = { ...(rec.extraQueryParams || {}) };\n  if (rec.landingUrl) {\n    try {\n      const parsedUrl = new URL(rec.landingUrl);\n      for (const [key, value] of parsedUrl.searchParams.entries()) {\n        if (key === 'utm_source' && !rawUtm.utm_source) rawUtm.utm_source = value;\n        else if (key === 'utm_medium' && !rawUtm.utm_medium) rawUtm.utm_medium = value;\n        else if (key === 'utm_campaign' && !rawUtm.utm_campaign) rawUtm.utm_campaign = value;\n        else if (key === 'utm_term' && !rawUtm.utm_term) rawUtm.utm_term = value;\n        else if (key === 'utm_content' && !rawUtm.utm_content) rawUtm.utm_content = value;\n        else if (!(key in mergedExtra)) mergedExtra[key] = value;\n      }\n    } catch (_urlErr) {\n      // Non-URL string or relative path; ignore URL parsing error\n    }\n  }\n\n  const sourceRes = resolveAlias(rawUtm.utm_source, tax.sources);\n  const mediumRes = resolveAlias(rawUtm.utm_medium, tax.mediums);\n  const rawCampaign = rawUtm.utm_campaign ? String(rawUtm.utm_campaign).trim() : '';\n  const normalizedCampaign = slugifySegment(rawCampaign);\n  const normalizedTerm = rawUtm.utm_term ? slugifySegment(rawUtm.utm_term) : '';\n  const normalizedContent = rawUtm.utm_content ? slugifySegment(rawUtm.utm_content) : '';\n\n  const campaignRegex = new RegExp(tax.campaignRegex || '^[a-z0-9]+(?:_[a-z0-9]+){2,7}$');\n  const campaignValidFormat = normalizedCampaign.length > 0 && campaignRegex.test(normalizedCampaign);\n\n  const allowedPairs = tax.allowedSourceMediumPairs || {};\n  const pairAllowed =\n    sourceRes.matched &&\n    mediumRes.matched &&\n    Array.isArray(allowedPairs[sourceRes.canonical]) &&\n    allowedPairs[sourceRes.canonical].includes(mediumRes.canonical);\n\n  const allowedParams = new Set(tax.allowedQueryParams || []);\n  const knownClickIds = new Set(tax.knownClickIds || []);\n  const quarantinedParams = {};\n  const retainedParams = {};\n\n  for (const [paramKey, paramVal] of Object.entries(mergedExtra)) {\n    if (allowedParams.has(paramKey)) {\n      retainedParams[paramKey] = paramVal;\n    } else if (knownClickIds.has(paramKey.toLowerCase())) {\n      retainedParams[paramKey] = paramVal;\n    } else {\n      quarantinedParams[paramKey] = paramVal;\n    }\n  }\n\n  const hasQuarantinedParams = Object.keys(quarantinedParams).length > 0;\n  const issues = [];\n\n  if (!rawUtm.utm_source || String(rawUtm.utm_source).trim() === '') {\n    issues.push('MISSING_UTM_SOURCE');\n  } else if (!sourceRes.matched) {\n    issues.push(`UNKNOWN_UTM_SOURCE:${sourceRes.raw}`);\n  }\n\n  if (!rawUtm.utm_medium || String(rawUtm.utm_medium).trim() === '') {\n    issues.push('MISSING_UTM_MEDIUM');\n  } else if (!mediumRes.matched) {\n    issues.push(`UNKNOWN_UTM_MEDIUM:${mediumRes.raw}`);\n  }\n\n  if (sourceRes.matched && mediumRes.matched && !pairAllowed) {\n    issues.push(`INVALID_SOURCE_MEDIUM_PAIR:${sourceRes.canonical}+${mediumRes.canonical}`);\n  }\n\n  if (!rawCampaign) {\n    issues.push('MISSING_UTM_CAMPAIGN');\n  } else if (cfg.strictCampaignPattern && !campaignValidFormat) {\n    issues.push(`CAMPAIGN_NAMING_VIOLATION:${normalizedCampaign}`);\n  }\n\n  if (hasQuarantinedParams && cfg.quarantineUnknownParams) {\n    issues.push(`QUARANTINED_PARAMS:${Object.keys(quarantinedParams).join(',')}`);\n  }\n\n  const status =\n    issues.length === 0\n      ? 'COMPLIANT'\n      : issues.some((i) => i.startsWith('UNKNOWN_') || i.startsWith('INVALID_SOURCE_MEDIUM_PAIR') || i.startsWith('CAMPAIGN_NAMING_VIOLATION'))\n      ? 'NON_COMPLIANT_QUARANTINED'\n      : 'PARTIAL_NORMALIZED';\n\n  const hubspotProperties = {\n    utm_source: sourceRes.canonical || '',\n    utm_medium: mediumRes.canonical || '',\n    utm_campaign: normalizedCampaign || '',\n    utm_term: normalizedTerm || '',\n    utm_content: normalizedContent || '',\n    [cfg.complianceStatusField]: status\n  };\n\n  if (hasQuarantinedParams && cfg.quarantineUnknownParams) {\n    hubspotProperties[cfg.quarantineField] = JSON.stringify({\n      quarantinedAt: ctx.receivedAt,\n      correlationId: ctx.correlationId,\n      params: quarantinedParams\n    });\n  }\n\n  results.push({\n    json: {\n      correlationId: ctx.correlationId,\n      sourceType: ctx.sourceType,\n      evaluatedAt: new Date().toISOString(),\n      dryRun: cfg.dryRun,\n      status,\n      isCompliant: status === 'COMPLIANT',\n      needsQuarantine: hasQuarantinedParams && cfg.quarantineUnknownParams,\n      issues,\n      record: {\n        contactId: rec.contactId,\n        email: rec.email\n      },\n      before: {\n        utm: rawUtm,\n        extraQueryParams: mergedExtra\n      },\n      after: {\n        utm: {\n          utm_source: hubspotProperties.utm_source,\n          utm_medium: hubspotProperties.utm_medium,\n          utm_campaign: hubspotProperties.utm_campaign,\n          utm_term: hubspotProperties.utm_term,\n          utm_content: hubspotProperties.utm_content\n        },\n        retainedParams,\n        quarantinedParams\n      },\n      hubspotUpdatePayload: {\n        contactId: rec.contactId,\n        properties: hubspotProperties\n      },\n      config: cfg\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node-enforce-taxonomy",
+      "name": "Code: Enforce Taxonomy & Quarantine",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1700,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-dry-run",
+              "leftValue": "={{ $json.dryRun }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-dry-run-gate",
+      "name": "IF: Dry-Run Mode Enabled?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1940,
+        400
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Dry-run path: simulate HubSpot patch without mutating CRM records\nconst items = $input.all();\nreturn items.map((item) => ({\n  json: {\n    ...item.json,\n    writeAction: 'SKIPPED_DRY_RUN',\n    httpStatus: null,\n    error: null\n  }\n}));"
+      },
+      "id": "node-dry-run-sim",
+      "name": "Code: Simulate HubSpot Patch (Dry-Run)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2180,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-has-contact-id",
+              "leftValue": "={{ $json.record.contactId }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-has-contact-id",
+      "name": "IF: Has HubSpot Contact ID?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2180,
+        560
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $json.record.contactId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $json.hubspotUpdatePayload.properties }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "node-patch-hubspot-contact",
+      "name": "HTTP: Patch HubSpot Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2420,
+        500
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize live HubSpot PATCH response and prepare retry metadata if rate-limited or 5xx\nconst prev = $('IF: Has HubSpot Contact ID?').item.json;\nconst resp = $input.first().json || {};\nconst statusCode = Number(resp.statusCode ?? resp.status ?? 200);\nconst isSuccess = statusCode >= 200 && statusCode < 300;\nconst retryable = statusCode === 429 || statusCode >= 500;\n\nreturn [\n  {\n    json: {\n      ...prev,\n      writeAction: isSuccess ? 'PATCHED_HUBSPOT_CONTACT' : 'FAILED_HUBSPOT_PATCH',\n      httpStatus: statusCode,\n      retryable,\n      attempt: 1,\n      error: isSuccess ? null : `HubSpot PATCH returned HTTP ${statusCode}`\n    }\n  }\n];"
+      },
+      "id": "node-eval-patch-result",
+      "name": "Code: Evaluate Patch Result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2660,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond-retryable",
+              "leftValue": "={{ $json.retryable }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-check-retry",
+      "name": "IF: Retryable Error (429 / 5xx)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        500
+      ]
+    },
+    {
+      "parameters": {
+        "amount": 2,
+        "unit": "seconds"
+      },
+      "id": "node-backoff-wait",
+      "name": "Wait: Exponential Backoff",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        3100,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "=https://api.hubapi.com/crm/v3/objects/contacts/{{ $json.record.contactId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $json.hubspotUpdatePayload.properties }) }}",
+        "options": {
+          "timeout": 15000,
+          "response": {
+            "response": {
+              "neverError": true,
+              "fullResponse": true
+            }
+          }
+        }
+      },
+      "id": "node-retry-patch-contact",
+      "name": "HTTP: Retry Patch HubSpot Contact",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        3320,
+        420
+      ],
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_HUBSPOT_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Record outcome after retry attempt\nconst prev = $('HTTP: Retry Patch HubSpot Contact').item.json;\nconst resp = $input.first().json || {};\nconst statusCode = Number(resp.statusCode ?? resp.status ?? 200);\nconst isSuccess = statusCode >= 200 && statusCode < 300;\n\nreturn [\n  {\n    json: {\n      ...prev,\n      writeAction: isSuccess ? 'PATCHED_HUBSPOT_CONTACT_AFTER_RETRY' : 'FAILED_AFTER_RETRY',\n      httpStatus: statusCode,\n      retryable: false,\n      attempt: 2,\n      error: isSuccess ? null : `Retry failed with HTTP ${statusCode}`\n    }\n  }\n];"
+      },
+      "id": "node-finalize-retry",
+      "name": "Code: Finalize Retry Outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3540,
+        420
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Mark non-CRM webhook event as validated/quarantined without HubSpot contact ID\nconst item = $input.first().json;\nreturn [\n  {\n    json: {\n      ...item,\n      writeAction: 'EVALUATED_NO_CONTACT_ID',\n      httpStatus: null,\n      error: null\n    }\n  }\n];"
+      },
+      "id": "node-no-contact-id",
+      "name": "Code: Mark Event Without Contact ID",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        660
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## 3. Safety Gate, Backoff & Audit Summary\nEnforces `DRY_RUN` safety before live mutations, retries transient `429`/5xx responses, and aggregates compliance, normalization, and quarantine metrics into a structured audit report.",
+        "height": 220,
+        "width": 380,
+        "color": 6
+      },
+      "id": "sticky-safety-audit",
+      "name": "Sticky: Safety Gate & Audit Summary",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        3360,
+        140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Aggregate audit summary across all processed UTM records\nconst items = $input.all().map((i) => i.json);\n\nlet compliantCount = 0;\nlet partialNormalizedCount = 0;\nlet nonCompliantQuarantinedCount = 0;\nlet quarantinedParamRecords = 0;\nlet errorCount = 0;\n\nconst issueBreakdown = {};\nconst findings = [];\n\nfor (const item of items) {\n  if (item.status === 'COMPLIANT') compliantCount++;\n  else if (item.status === 'PARTIAL_NORMALIZED') partialNormalizedCount++;\n  else nonCompliantQuarantinedCount++;\n\n  if (item.needsQuarantine) quarantinedParamRecords++;\n  if (item.error) errorCount++;\n\n  for (const issue of item.issues || []) {\n    issueBreakdown[issue] = (issueBreakdown[issue] || 0) + 1;\n  }\n\n  findings.push({\n    contactId: item.record?.contactId || '',\n    email: item.record?.email || '',\n    status: item.status,\n    writeAction: item.writeAction,\n    beforeUtm: item.before?.utm || {},\n    afterUtm: item.after?.utm || {},\n    quarantinedParams: item.after?.quarantinedParams || {},\n    issues: item.issues || [],\n    error: item.error || null\n  });\n}\n\nconst first = items[0] || {};\n\nreturn [\n  {\n    json: {\n      correlationId: first.correlationId || `utm-${Date.now()}`,\n      generatedAt: new Date().toISOString(),\n      dryRun: Boolean(first.dryRun),\n      totalEvaluated: items.length,\n      compliantCount,\n      partialNormalizedCount,\n      nonCompliantQuarantinedCount,\n      quarantinedParamRecords,\n      errorCount,\n      issueBreakdown,\n      findings\n    }\n  }\n];"
+      },
+      "id": "node-build-audit-report",
+      "name": "Code: Build Taxonomy Audit Report",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3780,
+        520
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Webhook: Inbound UTM Payload": {
+      "main": [
+        [
+          {
+            "node": "Code: Load Taxonomy & Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Schedule: Batch UTM Audit": {
+      "main": [
+        [
+          {
+            "node": "Code: Load Taxonomy & Config",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Load Taxonomy & Config": {
+      "main": [
+        [
+          {
+            "node": "IF: Batch Sweep vs Inbound Event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Batch Sweep vs Inbound Event": {
+      "main": [
+        [
+          {
+            "node": "Code: Build HubSpot Search Query",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Extract UTM Candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Build HubSpot Search Query": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Search HubSpot Contacts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Search HubSpot Contacts": {
+      "main": [
+        [
+          {
+            "node": "Code: Extract UTM Candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Extract UTM Candidates": {
+      "main": [
+        [
+          {
+            "node": "Code: Enforce Taxonomy & Quarantine",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Enforce Taxonomy & Quarantine": {
+      "main": [
+        [
+          {
+            "node": "IF: Dry-Run Mode Enabled?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Dry-Run Mode Enabled?": {
+      "main": [
+        [
+          {
+            "node": "Code: Simulate HubSpot Patch (Dry-Run)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "IF: Has HubSpot Contact ID?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Simulate HubSpot Patch (Dry-Run)": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Taxonomy Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Has HubSpot Contact ID?": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Patch HubSpot Contact",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Mark Event Without Contact ID",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Patch HubSpot Contact": {
+      "main": [
+        [
+          {
+            "node": "Code: Evaluate Patch Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Evaluate Patch Result": {
+      "main": [
+        [
+          {
+            "node": "IF: Retryable Error (429 / 5xx)?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF: Retryable Error (429 / 5xx)?": {
+      "main": [
+        [
+          {
+            "node": "Wait: Exponential Backoff",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Code: Build Taxonomy Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait: Exponential Backoff": {
+      "main": [
+        [
+          {
+            "node": "HTTP: Retry Patch HubSpot Contact",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "HTTP: Retry Patch HubSpot Contact": {
+      "main": [
+        [
+          {
+            "node": "Code: Finalize Retry Outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Finalize Retry Outcome": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Taxonomy Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Code: Mark Event Without Contact ID": {
+      "main": [
+        [
+          {
+            "node": "Code: Build Taxonomy Audit Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "1.0.0",
+  "meta": {
+    "instanceId": "YOUR_N8N_INSTANCE_ID"
+  },
+  "tags": [
+    {
+      "name": "revops"
+    },
+    {
+      "name": "hubspot"
+    },
+    {
+      "name": "utm-governance"
+    }
+  ]
+}
